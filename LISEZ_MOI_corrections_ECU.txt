@@ -1,0 +1,32 @@
+CORRECTIONS DES DEUX ECU - STM32F407 DISCOVERY
+
+Fichiers:
+- ECU1_main_corrige.c : ECU1, acquisition ADC1 DMA sur PA1/PB0, calcul des angles et emission CAN.
+- ECU2_main_corrige.c : ECU2, reception CAN, retour potentiometre PB0, commande servo TIM4_CH1 sur PD12.
+
+Protocole CAN conserve et rendu coherent:
+- Identifiant standard: 0x123
+- DLC: 6 octets
+- Octets 0..1: angle capteur 1, int16 signe, Big Endian, en dixiemes de degre
+- Octets 2..3: angle capteur 2, int16 signe, Big Endian, en dixiemes de degre
+- Octets 4..5: difference angle1-angle2, int16 signe, Big Endian, en dixiemes de degre
+- ECU2 verifie la coherence de la difference et l'accord des deux capteurs avant d'accepter la consigne.
+
+Modifications principales:
+- ECU1: suppression du double lancement ADC DMA; verification de l'initialisation CMSIS-RTOS2 et de la creation de la tache; verification du retour d'envoi CAN.
+- ECU2: mode CAN_NORMAL au lieu de LOOPBACK; suppression du test servo pas-a-pas dans la boucle de commande; consigne prise depuis CAN (angle1); retour mesure par PB0; decodage Big Endian; verification DLC/ID/type; controle redondance; timeout CAN; indicateur defaut sur PD14.
+- Les initialisations CubeMX existantes (horloge, ADC, DMA, TIM4, GPIO) sont conservees autant que possible.
+
+A VERIFIER AVANT COMPILATION / ESSAI:
+1. Ces fichiers remplacent uniquement main.c dans les projets CubeIDE respectifs. Garder les autres fichiers generes par CubeMX.
+2. ECU2 doit avoir le vecteur CAN1_RX0_IRQHandler dans stm32f4xx_it.c qui appelle HAL_CAN_IRQHandler(&hcan1). Le NVIC CAN1_RX0 doit etre active dans le MSP/CubeMX. Sans cela le callback de reception ne sera pas appele.
+3. Verifier dans HAL_CAN_MspInit les broches CAN1_RX/CAN1_TX configurees en AF9 et le transceiver CAN externe. Ne jamais relier directement CAN_TX/RX du MCU au bus CANH/CANL.
+4. Les deux cartes doivent avoir le meme debit CAN. Avec PCLK1=42 MHz, Prescaler=6, BS1=10 TQ et BS2=3 TQ donnent 500 kbit/s.
+5. Le bus physique doit avoir un transceiver sur chaque noeud et une terminaison 120 ohms a chaque extremite du bus.
+6. Les seuils REDUNDANCY_MAX_DEG10=50 (5 degres), ERR_SEUIL_DEG10=50 et CAN_TIMEOUT_MS=100 sont des valeurs initiales a calibrer/valider sur banc, pas des seuils certifies.
+7. Le retour PB0 est converti lineairement sur 0..4095 vers -30..+30 degres. Adapter ADC_FB_MIN/MAX a la plage reelle mesuree du potentiometre.
+8. SERVO_MIN_US=1000, SERVO_MAX_US=2000 et SERVO_CENTRE_US=1500 sont des limites initiales de banc. Verifier mecaniquement le sens, la plage et la position neutre avant de connecter la tringlerie. En cas de timeout, 1500 us est une position neutre de banc, pas une garantie de position sure.
+9. Le protocole de 6 octets n'inclut pas de CRC ni de compteur de sequence. Il ne constitue donc pas une protection complete contre les erreurs de transmission. Ne pas presenter cette version comme une implementation certifiee ISO 26262 ou AUTOSAR E2E.
+10. ECU1 utilise CMSIS-RTOS2 (cmsis_os.h). ECU2 reste une boucle bare-metal periodique de 20 ms; cette livraison ne constitue pas encore une architecture FreeRTOS complete sur les deux ECU.
+
+Validation: les fichiers ont ete generes a partir des deux main.c fournis. La compilation finale doit etre faite dans les deux projets CubeIDE avec leurs fichiers .ioc, HAL, MSP et interruptions reels; ceux-ci n'ont pas ete fournis ici.
