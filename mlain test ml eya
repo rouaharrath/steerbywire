@@ -1,0 +1,230 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Slave (Roadwheel ECU) - Steer-by-Wire E2E RX + Servo PWM
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include "cmsis_os.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <stdint.h>
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+#define SERVO_PULSE_CENTER_US    1500U
+#define SERVO_PULSE_MIN_US       1000U
+#define SERVO_PULSE_MAX_US       2000U
+#define SERVO_DIR                (1.0f)
+#define MAX_WHEEL_ANGLE_CDEGREES 4500
+
+#define CAN_RX_STD_ID            0x123U
+#define E2E_CRC8_POLY            0x1DU
+#define E2E_CRC8_INIT            0xFFU
+#define E2E_MAX_COUNTER_STEP     5U
+#define CAN_TIMEOUT_MS           150U
+#define SLAVE_TASK_PERIOD_MS     10U
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+CAN_HandleTypeDef hcan1;
+TIM_HandleTypeDef htim3;
+
+/* USER CODE BEGIN PV */
+CAN_RxHeaderTypeDef can_rx_header;
+uint8_t can_rx_data[8];
+
+volatile int16_t  rx_angle_cdeg = 0;
+volatile uint8_t  rx_fault = 1U;
+volatile uint8_t  rx_e2e_ok = 0U;
+volatile uint32_t last_valid_rx_tick = 0U;
+
+static uint8_t  last_rx_counter = 0U;
+static uint8_t  has_seen_counter = 0U;
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_CAN1_Init(void);
+static void MX_TIM3_Init(void);
+void MX_FREERTOS_Init(void);
+
+/* USER CODE BEGIN PFP */
+uint8_t E2E_CalcCrc8(const uint8_t *data, uint8_t len);
+void Slave_StepTask(void);
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+uint8_t E2E_CalcCrc8(const uint8_t *data, uint8_t len)
+{
+  uint8_t crc = E2E_CRC8_INIT;
+  for (uint8_t i = 0U; i < len; i++)
+  {
+    crc ^= data[i];
+    for (uint8_t bit = 0U; bit < 8U; bit++)
+    {
+      if ((crc & 0x80U) != 0U)
+      {
+        crc = (uint8_t)(((uint8_t)(crc << 1)) ^ E2E_CRC8_POLY);
+      }
+      else
+      {
+        crc = (uint8_t)(crc << 1);
+      }
+    }
+  }
+  return crc;
+}
+
+static void Slave_CAN_ConfigureFilterAndStart(void)
+{
+  CAN_FilterTypeDef filter = {0};
+  filter.FilterBank           = 0;
+  filter.FilterMode           = CAN_FILTERMODE_IDMASK;
+  filter.FilterScale          = CAN_FILTERSCALE_32BIT;
+  filter.FilterIdHigh         = (uint16_t)(CAN_RX_STD_ID << 5);
+  filter.FilterIdLow          = 0x0000U;
+  filter.FilterMaskIdHigh     = (uint16_t)(0x7FFU << 5);
+  filter.FilterMaskIdLow      = 0x0000U;
+  filter.FilterFIFOAssignment = CAN_RX_FIFO0;
+  filter.FilterActivation     = ENABLE;
+  filter.SlaveStartFilterBank = 14;
+
+  if (HAL_CAN_ConfigFilter(&hcan1, &filter) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_CAN_Start(&hcan1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+static uint32_t Slave_AngleToPulseUs(int16_t angle_cdeg, uint8_t safe_state)
+{
+  if (safe_state != 0U)
+  {
+    return SERVO_PULSE_CENTER_US;
+  }
+
+  float norm = (((float)angle_cdeg) / ((float)MAX_WHEEL_ANGLE_CDEGREES)) * SERVO_DIR;
+  if (norm > 1.0f)  norm = 1.0f;
+  if (norm < -1.0f) norm = -1.0f;
+
+  float pulse = (float)SERVO_PULSE_CENTER_US;
+  if (norm >= 0.0f)
+  {
+    pulse += norm * ((float)(SERVO_PULSE_MAX_US - SERVO_PULSE_CENTER_US));
+  }
+  else
+  {
+    pulse += (-norm) * ((float)(SERVO_PULSE_CENTER_US - SERVO_PULSE_MIN_US));
+  }
+
+  if (pulse < (float)SERVO_PULSE_MIN_US) pulse = (float)SERVO_PULSE_MIN_US;
+  if (pulse > (float)SERVO_PULSE_MAX_US) pulse = (float)SERVO_PULSE_MAX_US;
+
+  return (uint32_t)pulse;
+}
+
+void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan)
+{
+  if (hcan->Instance == CAN1)
+  {
+    if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &can_rx_header, can_rx_data) == HAL_OK)
+    {
+      if ((can_rx_header.StdId == CAN_RX_STD_ID) && (can_rx_header.DLC >= 5U))
+      {
+        uint8_t calc_crc = E2E_CalcCrc8(can_rx_data, 4U);
+        uint8_t pkt_crc  = can_rx_data[4];
+
+        if (calc_crc == pkt_crc)
+        {
+          uint8_t pkt_cnt = can_rx_data[3];
+          uint8_t delta   = (uint8_t)(pkt_cnt - last_rx_counter);
+
+          if ((has_seen_counter == 0U) ||
+              ((delta >= 1U) && (delta <= E2E_MAX_COUNTER_STEP)))
+          {
+            uint16_t raw_u16 = ((uint16_t)can_rx_data[0] << 8) | (uint16_t)can_rx_data[1];
+            rx_angle_cdeg      = (int16_t)raw_u16;
+            rx_fault           = can_rx_data[2];
+            rx_e2e_ok          = 1U;
+            last_rx_counter    = pkt_cnt;
+            has_seen_counter   = 1U;
+            last_valid_rx_tick = HAL_GetTick();
+          }
+        }
+      }
+    }
+  }
+}
+
+void Slave_StepTask(void)
+{
+  uint32_t now = HAL_GetTick();
+  int16_t angle_cmd = rx_angle_cdeg;
+  uint8_t fault_cmd = rx_fault;
+  uint8_t e2e_state = rx_e2e_ok;
+
+  uint8_t timed_out = ((last_valid_rx_tick == 0U) ||
+                       ((now - last_valid_rx_tick) > CAN_TIMEOUT_MS)) ? 1U : 0U;
+
+  uint8_t enter_safe_state = ((timed_out != 0U) || (e2e_state == 0U) || (fault_cmd != 0U))
+                             ? 1U : 0U;
+
+  uint32_t pulse_us = Slave_AngleToPulseUs(angle_cmd, enter_safe_state);
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pulse_us);
+}
+/* USER CODE END 0 */
+
+int main(void)
+{
+  HAL_Init();
+  SystemClock_Config();
+
+  MX_GPIO_Init();
+  MX_CAN1_Init();
+  MX_TIM3_Init();
+
+  /* USER CODE BEGIN 2 */
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, SERVO_PULSE_CENTER_US);
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  Slave_CAN_ConfigureFilterAndStart();
+  /* USER CODE END 2 */
+
+  MX_FREERTOS_Init();
+  osKernelStart();
+
+  while (1)
+  {
+  }
+}
+
+/* Keep CubeMX SystemClock_Config, MX_GPIO_Init, MX_CAN1_Init, MX_TIM3_Init,
+   and Error_Handler below. */
