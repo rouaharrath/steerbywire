@@ -34,7 +34,6 @@
 #define E2E_CRC8_INIT            0xFFU
 #define E2E_MAX_COUNTER_STEP     5U
 #define CAN_TIMEOUT_MS           150U
-#define SLAVE_TASK_PERIOD_MS     10U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -48,7 +47,7 @@ TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
 CAN_RxHeaderTypeDef can_rx_header;
-uint8_t can_rx_data[8];
+uint8_t can_rx_data[8] = {0U};
 
 volatile int16_t  rx_angle_cdeg = 0;
 volatile uint8_t  rx_fault = 1U;
@@ -200,31 +199,40 @@ void Slave_StepTask(void)
 }
 /* USER CODE END 0 */
 
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
 int main(void)
 {
+  /* MCU Configuration--------------------------------------------------------*/
   HAL_Init();
   SystemClock_Config();
 
+  /* Initialize configured peripherals */
   MX_GPIO_Init();
   MX_CAN1_Init();
   MX_TIM3_Init();
 
   /* USER CODE BEGIN 2 */
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, SERVO_PULSE_CENTER_US);
+
   if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1) != HAL_OK)
   {
     Error_Handler();
   }
+
   Slave_CAN_ConfigureFilterAndStart();
   /* USER CODE END 2 */
 
+  /* Call init function for freertos objects */
   MX_FREERTOS_Init();
+
+  /* Start scheduler */
   osKernelStart();
 
+  /* We should never get here as control is now taken by the scheduler */
   while (1)
   {
   }
 }
-
-/* Keep CubeMX SystemClock_Config, MX_GPIO_Init, MX_CAN1_Init, MX_TIM3_Init,
-   and Error_Handler below. */
